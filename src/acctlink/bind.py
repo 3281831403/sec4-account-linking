@@ -37,6 +37,12 @@ def _owns_primary(actor: Any, primary: str | None) -> bool:
     return primary in _owned_values(actor, "primary_accounts")
 
 
+def _owns_external(actor: Any, external: str | None) -> bool:
+    if not external:
+        return False
+    return external in _owned_values(actor, "external_identities")
+
+
 def _bindings(store: dict) -> list[dict]:
     bindings = store.setdefault("bindings", [])
     if not isinstance(bindings, list):
@@ -54,6 +60,13 @@ def _audit(store: dict) -> list[dict]:
 def _find_binding(bindings: list[dict], primary: str, external: str) -> dict | None:
     for binding in bindings:
         if binding.get("primary") == primary and binding.get("external") == external:
+            return binding
+    return None
+
+
+def _find_binding_by_external(bindings: list[dict], external: str) -> dict | None:
+    for binding in bindings:
+        if binding.get("external") == external:
             return binding
     return None
 
@@ -129,7 +142,11 @@ def parse_request(req: Any) -> dict:
 def check_ownership(request: dict, actor: Any) -> bool:
     """Return whether the actor owns both accounts named in the request."""
     req = parse_request(request)
-    return bool(req.get("primary") and req.get("external") and actor)
+    primary = req.get("primary")
+    external = req.get("external")
+    if not primary or not external or actor is None:
+        return False
+    return _owns_primary(actor, primary) and _owns_external(actor, external)
 
 
 def check_confirmation(request: dict, token: Any, now: float) -> bool:
@@ -156,6 +173,11 @@ def check_confirmation(request: dict, token: Any, now: float) -> bool:
     if request_id is not None and token.get("request_id") != request_id:
         return False
 
+    expires_at = token.get("expires_at")
+    if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+        if now >= expires_at:
+            return False
+
     return True
 
 
@@ -163,7 +185,10 @@ def check_unique(store: dict, external: str) -> bool:
     """Return whether an external identity is still available."""
     if not external:
         return False
-    return True
+    bindings = store.get("bindings")
+    if not isinstance(bindings, list):
+        return True
+    return _find_binding_by_external(bindings, external) is None
 
 
 def bind(store: dict, request: dict, now: float) -> dict:
@@ -174,17 +199,23 @@ def bind(store: dict, request: dict, now: float) -> dict:
 
     if not primary or not external:
         return {"ok": False, "error": "invalid_request"}
-    if not _owns_primary(req.get("actor"), primary):
+    if req.get("duplicate_fields"):
+        return {"ok": False, "error": "invalid_request"}
+
+    actor = req.get("actor")
+    if not check_ownership(req, actor):
         return {"ok": False, "error": "forbidden"}
 
     token = req.get("token")
     if not token:
         return {"ok": False, "error": "confirmation_required"}
+    if not check_confirmation(req, token, now):
+        return {"ok": False, "error": "confirmation_invalid"}
 
     bindings = _bindings(store)
     existing = _find_binding(bindings, primary, external)
     if existing is not None:
-        raise ValueError("binding already exists")
+        return {"ok": True, "created": False, "binding": dict(existing)}
 
     if not check_unique(store, external):
         return {"ok": False, "error": "external_already_bound"}
@@ -196,11 +227,21 @@ def bind(store: dict, request: dict, now: float) -> dict:
         "bound_at": now,
     }
     bindings.append(binding)
+    _audit(store).append(
+        {
+            "event": "bind",
+            "primary": primary,
+            "external": external,
+            "actor": _actor_id(actor),
+            "request_id": req.get("request_id"),
+            "at": now,
+        }
+    )
     return {"ok": True, "created": True, "binding": dict(binding)}
 
 
 def unbind(store: dict, request: dict, now: float, actor: Any) -> dict:
-    """Remove an existing binding."""
+    """Remove an existing binding, leaving an audit record."""
     req = parse_request(request)
     primary = req.get("primary")
     external = req.get("external")
@@ -208,12 +249,26 @@ def unbind(store: dict, request: dict, now: float, actor: Any) -> dict:
     if not primary or not external:
         return {"ok": False, "error": "invalid_request"}
 
+    effective_actor = actor if actor is not None else req.get("actor")
+    if not _owns_primary(effective_actor, primary):
+        return {"ok": False, "error": "forbidden"}
+
     bindings = _bindings(store)
     binding = _find_binding(bindings, primary, external)
     if binding is None:
         return {"ok": True, "removed": False}
 
     bindings.remove(binding)
+    _audit(store).append(
+        {
+            "event": "unbind",
+            "primary": primary,
+            "external": external,
+            "actor": _actor_id(effective_actor),
+            "request_id": req.get("request_id"),
+            "at": now,
+        }
+    )
     return {"ok": True, "removed": True}
 
 
@@ -228,6 +283,8 @@ def validate_request(request: dict) -> list[str]:
         issues.append("missing_external")
     if not req.get("actor"):
         issues.append("missing_actor")
+    if not req.get("token"):
+        issues.append("missing_confirmation")
     if req.get("duplicate_fields"):
         issues.append("duplicate_fields")
 
@@ -235,16 +292,14 @@ def validate_request(request: dict) -> list[str]:
 
 
 def link_batch(requests: list[dict], store: dict, now: float) -> dict:
-    """Process a sequence of binding requests."""
+    """Process a sequence of binding requests, each independently."""
     results: list[dict] = []
-    current: dict = {}
 
     for item in requests:
         if not isinstance(item, dict):
             results.append({"ok": False, "error": "invalid_request"})
             continue
-        current.update(item)
-        results.append(bind(store, current, now))
+        results.append(bind(store, item, now))
 
     return {
         "ok": bool(results) and all(result.get("ok") is True for result in results),
